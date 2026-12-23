@@ -13,7 +13,11 @@ designed for a non-touch 240x320 display and three physical buttons.
 - Live speed (hero number), trip distance, ride time, average speed, odometer
 - GPS ride recording to SD card as CSV (`/RIDE001.CSV`, `/RIDE002.CSV`, ...)
 - Ride history with date/time and distance, ride details, route map drawn
-  from the recorded GPS track
+  from the recorded GPS track (SELECT on a ride opens its map)
+- **Offline vector map** (v4.0+): roads and rivers around your riding area
+  drawn from a `MAP.BIN` file on the SD card, position centred, zoom
+  500 m - 16 km with PREV/NEXT. The included map covers a 50 km radius
+  around Mu-se, Northern Shan State, Myanmar (OpenStreetMap data)
 - BLE link to a phone for speed/distance fallback when GPS has no fix
 - 3 themes (SPORT / MIDNIGHT / LIGHT), brightness, km/h or mph, 12/24h clock
 - Settings and odometer saved in NVS, survive reflashing
@@ -58,6 +62,20 @@ Panel note: the GMT024 is a TN (normally black) panel, so the code sets
 2. Install libraries: **Adafruit GFX**, **Adafruit ST7735/ST7789**,
    **TinyGPSPlus**. BLE, SD, SPI and Preferences come with the ESP32 core.
 3. Open `THUTA_Bike_Computer.ino`, select your ESP32 dev board, upload.
+
+## Offline map
+
+The MAP page reads `MAP.BIN` from the SD card root. It is a compact
+binary grid of road/river segments built from OpenStreetMap data
+(© OpenStreetMap contributors, ODbL). To build a map for your own area,
+use the scripts in `tools/`:
+
+1. Download your country extract (`.osm.pbf`) from
+   [Geofabrik](https://download.geofabrik.de/).
+2. `tools/extract_osm.py` - extract roads/rivers around your centre point
+   (edit the centre coordinates and radius at the top).
+3. `tools/make_map_bin.py` - simplify and pack into `MAP.BIN`.
+4. Copy `MAP.BIN` to the SD card root.
 
 Fonts are embedded in the sketch, no extra font files needed.
 

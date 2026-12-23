@@ -1,5 +1,5 @@
 // ============================================================================
-// THUTA Bike Computer v3.2  -  ESP32 + ST7789 240x320 + BN-220 GPS
+// THUTA Bike Computer v4.1  -  ESP32 + ST7789 240x320 + BN-220 GPS
 // ----------------------------------------------------------------------------
 // UI: button-first instrument design for the 3 physical buttons (the screen
 //     is NOT touch): full-bleed data fields, divider lines, inverted menu
@@ -54,7 +54,7 @@
 
 #define SERVICE_UUID "12345678-1234-1234-1234-123456789000"
 #define DATA_UUID    "12345678-1234-1234-1234-123456789001"
-#define FIRMWARE_VER "V3.2.0"
+#define FIRMWARE_VER "V4.1.0"
 
 // Display: GMT024 2.4" ST7789V 240x320, TN panel (normally black).
 // Adafruit's ST7789 init turns inversion ON (for IPS panels), which makes
@@ -1042,7 +1042,7 @@ uint32_t rideStartMs = 0, rideElapsedBeforeMs = 0, lastRecordMs = 0;
 float rideMaxSpeed = 0;
 char rideFileName[24] = "/RIDE001.CSV";
 
-enum Page : uint8_t { PAGE_DASHBOARD, PAGE_HISTORY, PAGE_ROUTE, PAGE_SETTINGS,
+enum Page : uint8_t { PAGE_DASHBOARD, PAGE_HISTORY, PAGE_ROUTE, PAGE_MAP, PAGE_SETTINGS,
                       PAGE_RIDE_DETAIL, PAGE_HISTORY_SETTINGS };
 Page currentPage = PAGE_DASHBOARD;
 
@@ -1056,6 +1056,9 @@ struct TrackInfo {
   double minLat, maxLat, minLon, maxLon;
 };
 bool showSystemInfo = false;
+bool routeFromDetail = false;  // Route opened from Ride Detail
+int mapZoom = 2;               // offline map zoom index
+double mapDrawnLat = 999, mapDrawnLon = 999;
 
 #define MAX_HISTORY 32
 struct HistoryItem { char name[24]; char when[20]; float distance; };
@@ -1253,7 +1256,7 @@ void drawClockChip(bool force) {
   }
   drawText(232, 5, buf, &Thuta13, pal.cyan, 2);
 }
-// page: 0..3 for the four main pages (ticks shown), -1 for sub screens
+// page: 0..4 for the five main pages (ticks shown), -1 for sub screens
 void drawStatusBar(const char *title, int page) {
   gfx->fillRect(0, 0, 240, 24, pal.bg);
   drawText(8, 5, title, &Thuta13, pal.text);
@@ -1261,8 +1264,8 @@ void drawStatusBar(const char *title, int page) {
   lastClockMinute = -1; drawClockChip(true);
   gfx->fillRect(0, 23, 240, 2, pal.green);
   if (page >= 0) {
-    for (int i = 0; i < 4; i++)
-      gfx->fillRect(196 + i * 10, 27, 8, 2, i == page ? pal.green : pal.line);
+    for (int i = 0; i < 5; i++)
+      gfx->fillRect(186 + i * 10, 27, 8, 2, i == page ? pal.green : pal.line);
   }
 }
 void drawBtnBar(const char *left, const char *mid, const char *right) {
@@ -1751,7 +1754,7 @@ void drawRideDetail() {
     drawText(230, ry - 1, rows[i].value, &Thuta13, pal.text, 2);
     if (i < 3) gfx->drawFastHLine(0, ry + 18, 240, pal.line);
   }
-  drawBtnBar("PREV RIDE", "BACK", "NEXT RIDE");
+  drawBtnBar("PREV RIDE", "MAP", "NEXT RIDE");
 }
 
 // ==================== ROUTE MAP (full screen) ====================
@@ -1890,11 +1893,12 @@ void drawRoute() {
     if (y < mapY + 4) y = mapY + 4; if (y > mapY + mapH - 5) y = mapY + mapH - 5;
     if (i == 0) { sx = x; sy = y; }
     else {
-      gfx->drawLine(px, py, x, y, pal.green);
-      gfx->drawLine(px + 1, py, x + 1, y, pal.green);
-      gfx->drawLine(px, py + 1, x, y + 1, pal.green);
-      gfx->drawLine(px - 1, py, x - 1, y, pal.green);
-      gfx->drawLine(px, py - 1, x, y - 1, pal.green);
+      // Thick line drawn as stepped filled circles (drawLine on the
+      // off-screen canvas did not show on device; circles do).
+      int dx = x - px, dy = y - py;
+      int steps = (abs(dx) > abs(dy) ? abs(dx) : abs(dy)) / 2 + 1;
+      for (int k = 0; k <= steps; k++)
+        gfx->fillCircle(px + dx * k / steps, py + dy * k / steps, 3, pal.green);
     }
     gfx->fillCircle(x, y, 2, pal.cyan);
     px = x; py = y; lx = x; ly = y;
@@ -1916,7 +1920,7 @@ void drawRoute() {
   snprintf(buf, sizeof(buf), "%.2f km", lastTrip);
   drawText(7, 274, buf, &Thuta13, pal.text);
   drawText(87, 262, "POINTS", &Thuta11, pal.muted);
-  snprintf(buf, sizeof(buf), "%u", count);
+  snprintf(buf, sizeof(buf), "%u/%u", trackStored, count);
   drawText(87, 274, buf, &Thuta13, pal.cyan);
   drawText(167, 262, "TIME", &Thuta11, pal.muted);
   snprintf(buf, sizeof(buf), "%lu:%02lu:%02lu",
@@ -1961,7 +1965,7 @@ void drawSettingsRow(int i) {
 }
 void drawSettingsFull() {
   gfx->fillScreen(pal.bg);
-  drawStatusBar("SETTINGS", 3);
+  drawStatusBar("SETTINGS", 4);
   for (int i = 0; i < 7; i++) drawSettingsRow(i);
   drawBtnBar("UP", "CHANGE", "DOWN");
 }
@@ -2055,11 +2059,126 @@ void drawHistorySettingsFull() {
   drawBtnBar("UP", "SELECT", "DOWN");
 }
 
+
+// ---------- Offline map (MAP.BIN on SD, Muse 50km) ----------
+static uint32_t rdU32(File &f) { uint8_t b[4]; f.read(b,4);
+  return (uint32_t)b[0] | ((uint32_t)b[1]<<8) | ((uint32_t)b[2]<<16) | ((uint32_t)b[3]<<24); }
+static int32_t rdI32(File &f) { return (int32_t)rdU32(f); }
+static uint16_t rdU16(File &f) { uint8_t b[2]; f.read(b,2); return b[0] | (b[1]<<8); }
+
+void drawMap() {
+  drawStatusBar("MAP", 3);
+  gfx->fillRect(0, 25, 240, 267, pal.bg);
+  static const int viewM[6] = {500, 1000, 2000, 4000, 8000, 16000};
+  int view = viewM[mapZoom];
+  bool hasGps = (currentLat != 0 && currentLon != 0);
+  double clat = hasGps ? currentLat : 23.99;
+  double clon = hasGps ? currentLon : 97.90;
+  mapDrawnLat = clat; mapDrawnLon = clon;
+  double pxLat = 240.0 / view * 110540.0;
+  double pxLon = 240.0 / view * 111320.0 * cos(clat * 0.0174532925);
+  File f;
+  if (sdReady) f = SD.open("/MAP.BIN", FILE_READ);
+  if (!f) {
+    drawText(120, 130, "NO MAP FILE", &Thuta15, pal.orange, 1);
+    drawText(120, 154, "Copy MAP.BIN to SD card", &Thuta13, pal.muted, 1);
+    drawBtnBar("ZOOM -", "BACK", "ZOOM +");
+    return;
+  }
+  char magic[7] = {0}; f.read((uint8_t*)magic, 6);
+  if (strcmp(magic, "THMAP1") != 0) {
+    f.close();
+    drawText(120, 140, "BAD MAP FILE", &Thuta15, pal.red, 1);
+    drawBtnBar("ZOOM -", "BACK", "ZOOM +");
+    return;
+  }
+  f.seek(14); int32_t southU = rdI32(f); int32_t westU = rdI32(f); int32_t cellU = rdI32(f);
+  uint16_t cols = rdU16(f); uint16_t rows = rdU16(f);
+  double cell = cellU / 1e6, south = southU / 1e6, west = westU / 1e6;
+  double halfLat = 140.0 / pxLat, halfLon = 125.0 / pxLon;
+  int r1 = (int)floor((clat - halfLat - south) / cell), r2 = (int)floor((clat + halfLat - south) / cell);
+  int c1 = (int)floor((clon - halfLon - west) / cell),  c2 = (int)floor((clon + halfLon - west) / cell);
+  if (r1 < 0) r1 = 0; if (c1 < 0) c1 = 0;
+  if (r2 >= rows) r2 = rows - 1; if (c2 >= cols) c2 = cols - 1;
+  int maxCls = (view <= 2000) ? 5 : (view <= 4000) ? 4 : (view <= 8000) ? 3 : 2;
+  uint16_t clsColor[7] = {pal.orange, pal.yellow, pal.text, pal.muted,
+                          pal.line, C565(70,80,92), C565(36,96,180)};
+  // One pass over the SD file: collect visible segments in RAM
+  // (buffered reads), then draw minor first, major roads on top.
+  struct MapSeg { uint8_t cls; int16_t x1, y1, x2, y2; };
+  static MapSeg segs[6000];
+  int segCount = 0;
+  uint8_t rbuf[1024];
+  for (int r = r1; r <= r2; r++) {
+    for (int c = c1; c <= c2; c++) {
+      f.seek(64 + ((uint32_t)r * cols + c) * 8);
+      uint32_t off = rdU32(f); uint16_t count = rdU16(f);
+      if (!off || !count) continue;
+      double oy = south + r * cell, ox = west + c * cell;
+      f.seek(off);
+      uint32_t remain = (uint32_t)count * 12;
+      while (remain > 0) {
+        int chunk = remain > sizeof(rbuf) ? sizeof(rbuf) : (int)remain;
+        chunk -= chunk % 12;
+        int got = f.read(rbuf, chunk);
+        if (got <= 0) break;
+        remain -= got;
+        for (int i = 0; i + 12 <= got; i += 12) {
+          uint8_t cls = rbuf[i];
+          if (cls != 6 && cls > maxCls) continue;
+          if (segCount >= 6000 && cls >= 4) continue;
+          if (segCount >= 6000) continue;
+          int16_t x1 = (int16_t)(rbuf[i+1] | (rbuf[i+2] << 8));
+          int16_t y1 = (int16_t)(rbuf[i+3] | (rbuf[i+4] << 8));
+          int16_t x2 = (int16_t)(rbuf[i+5] | (rbuf[i+6] << 8));
+          int16_t y2 = (int16_t)(rbuf[i+7] | (rbuf[i+8] << 8));
+          int sx1 = 120 + (int)((ox + x1 / 1e6 - clon) * pxLon);
+          int sy1 = 158 - (int)((oy + y1 / 1e6 - clat) * pxLat);
+          int sx2 = 120 + (int)((ox + x2 / 1e6 - clon) * pxLon);
+          int sy2 = 158 - (int)((oy + y2 / 1e6 - clat) * pxLat);
+          if ((sx1 < -20 && sx2 < -20) || (sx1 > 260 && sx2 > 260) ||
+              (sy1 < 5 && sy2 < 5) || (sy1 > 312 && sy2 > 312)) continue;
+          segs[segCount].cls = cls;
+          segs[segCount].x1 = sx1; segs[segCount].y1 = sy1;
+          segs[segCount].x2 = sx2; segs[segCount].y2 = sy2;
+          segCount++;
+        }
+      }
+    }
+  }
+  for (int pass = 6; pass >= 0; pass--) {
+    for (int i = 0; i < segCount; i++) {
+      if (segs[i].cls != pass) continue;
+      gfx->drawLine(segs[i].x1, segs[i].y1, segs[i].x2, segs[i].y2, clsColor[pass]);
+      if (pass <= 1) {
+        gfx->drawLine(segs[i].x1 + 1, segs[i].y1, segs[i].x2 + 1, segs[i].y2, clsColor[pass]);
+        gfx->drawLine(segs[i].x1, segs[i].y1 + 1, segs[i].x2, segs[i].y2 + 1, clsColor[pass]);
+      }
+    }
+  }
+  f.close();
+  // position marker (screen center)
+  gfx->fillCircle(120, 158, 7, pal.green);
+  gfx->drawCircle(120, 158, 7, pal.text);
+  gfx->fillCircle(120, 158, 2, pal.bg);
+  // north + scale + gps state
+  gfx->fillRect(212, 32, 20, 20, pal.panel);
+  drawText(222, 35, "N", &Thuta13, pal.text, 1);
+  char buf[24];
+  if (view < 1000) snprintf(buf, sizeof(buf), "%d m", view);
+  else snprintf(buf, sizeof(buf), "%d km", view / 1000);
+  drawText(8, 272, buf, &Thuta13, pal.cyan);
+  if (!hasGps) drawText(232, 272, "NO GPS", &Thuta13, pal.orange, 2);
+  drawBtnBar("ZOOM -", "BACK", "ZOOM +");
+}
+
+
 void drawPageContent() {
   switch (currentPage) {
     case PAGE_DASHBOARD: drawDashboardFull(); break;
     case PAGE_HISTORY: drawHistoryFull(); break;
     case PAGE_ROUTE: drawRoute(); break;
+    case PAGE_MAP: drawMap(); break;
     case PAGE_RIDE_DETAIL: drawRideDetail(); break;
     case PAGE_HISTORY_SETTINGS: drawHistorySettingsFull(); break;
     case PAGE_SETTINGS:
@@ -2079,6 +2198,7 @@ void drawPage() {
   }
 }
 void goToPage(Page p) {
+  if (p != PAGE_ROUTE && p != PAGE_RIDE_DETAIL) routeFromDetail = false;
   currentPage = p;
   // Route needs the ride list too (it auto-selects the latest ride),
   // not only the History page.
@@ -2336,13 +2456,15 @@ void handlePrevPress() {
   } else if (currentPage == PAGE_HISTORY_SETTINGS) {
     historySettingsSelection ^= 1;
     drawHistorySettingsRow(0); drawHistorySettingsRow(1);
+  } else if (currentPage == PAGE_MAP) {
+    if (mapZoom < 5) { mapZoom++; drawPage(); }
   } else if (currentPage == PAGE_RIDE_DETAIL) {
     if (historyCount) {
       detailHistoryIndex = (detailHistoryIndex + historyCount - 1) % historyCount;
       drawRideDetail();
     }
   } else if (currentPage != PAGE_HISTORY) {
-    goToPage((Page)((currentPage + 3) % 4));
+    goToPage((Page)((currentPage + 4) % 5));
   }
   // PAGE_HISTORY: short PREV is handled on release (hold = dashboard)
 }
@@ -2356,13 +2478,15 @@ void handleNextPress() {
   } else if (currentPage == PAGE_HISTORY_SETTINGS) {
     historySettingsSelection ^= 1;
     drawHistorySettingsRow(0); drawHistorySettingsRow(1);
+  } else if (currentPage == PAGE_MAP) {
+    if (mapZoom > 0) { mapZoom--; drawPage(); }
   } else if (currentPage == PAGE_RIDE_DETAIL) {
     if (historyCount) {
       detailHistoryIndex = (detailHistoryIndex + 1) % historyCount;
       drawRideDetail();
     }
   } else if (currentPage != PAGE_HISTORY) {
-    goToPage((Page)((currentPage + 1) % 4));
+    goToPage((Page)((currentPage + 1) % 5));
   }
   // PAGE_HISTORY: short NEXT is handled on release (hold = history settings)
 }
@@ -2398,10 +2522,17 @@ void handleSelectPress() {
       }
       break;
     case PAGE_RIDE_DETAIL:
-      goToPage(PAGE_HISTORY);
+      // SELECT opens this ride's route map
+      selectedHistory = detailHistoryIndex;
+      routeFromDetail = true;
+      goToPage(PAGE_ROUTE);
+      break;
+    case PAGE_MAP:
+      goToPage(PAGE_DASHBOARD);
       break;
     case PAGE_ROUTE:
-      goToPage(PAGE_DASHBOARD);
+      if (routeFromDetail) { routeFromDetail = false; goToPage(PAGE_RIDE_DETAIL); }
+      else goToPage(PAGE_DASHBOARD);
       break;
     case PAGE_HISTORY:
       // tap = view / hold = delete, decided on release/hold
@@ -2512,7 +2643,7 @@ void setupGps() {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== THUTA BIKE v3.2 ===");
+  Serial.println("\n=== THUTA BIKE v4.1 ===");
 
   loadSettings();
   applyTheme();
@@ -2575,6 +2706,9 @@ void loop() {
     lastScreenUpdate = now;
     updateDashboard();          // redraws changed fields only
   }
+  if (currentPage == PAGE_MAP && currentLat != 0 &&
+      (fabs(currentLat - mapDrawnLat) > 0.00036 || fabs(currentLon - mapDrawnLon) > 0.00036))
+    drawPage();
   drawClockChip(false);         // redraws only when the minute changes
   if (now - lastBleUpdate >= 1000) {
     lastBleUpdate = now;
