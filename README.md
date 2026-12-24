@@ -65,6 +65,8 @@ Panel note: the GMT024 is a TN (normally black) panel, so the code sets
 
 ## Offline map
 
+![Offline map preview](docs/offline-map.svg)
+
 The MAP page reads `MAP.BIN` from the SD card root. It is a compact
 binary grid of road/river segments built from OpenStreetMap data
 (© OpenStreetMap contributors, ODbL). To build a map for your own area,
